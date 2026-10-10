@@ -49,16 +49,21 @@ class CupsPrinterService:
     def wait_for_completion(self, job_id: str, timeout: float) -> None:
         """Wait until CUPS has sent the job to the printer.
 
+        The job is done when it is in the CUPS completed list. Its alerts tell
+        if it failed: a real Dymo job keeps "processing-to-stop-point" when it
+        completes, so do not wait for "job-completed-successfully".
+
         Raise PrintError if the job fails. If the job is not done before the
         timeout, cancel it, so that it does not print at an unexpected time later.
         """
         deadline = time.monotonic() + timeout
         while True:
-            alerts, status = self._job_state(job_id)
-            if "job-completed-successfully" in alerts:
+            state = self._job_state(job_id, "completed")
+            if state is not None:
+                self._raise_if_failed(job_id, *state)
                 return
-            if any(reason in alerts for reason in FAILED_JOB_REASONS):
-                raise PrintError(f"CUPS job {job_id} failed ({alerts}): {status}")
+            alerts, status = self._job_state(job_id, "not-completed") or ("", "")
+            self._raise_if_failed(job_id, alerts, status)
             if time.monotonic() >= deadline:
                 self._cancel(job_id)
                 raise PrintError(
@@ -67,10 +72,16 @@ class CupsPrinterService:
                 )
             time.sleep(self.poll_interval)
 
-    def _job_state(self, job_id: str) -> tuple[str, str]:
-        """Return the (alerts, status) lines that lpstat shows for the job."""
+    @staticmethod
+    def _raise_if_failed(job_id: str, alerts: str, status: str) -> None:
+        if any(reason in alerts for reason in FAILED_JOB_REASONS):
+            raise PrintError(f"CUPS job {job_id} failed ({alerts}): {status}")
+
+    def _job_state(self, job_id: str, which: str) -> tuple[str, str] | None:
+        """Return (alerts, status) for the job in the "completed" or
+        "not-completed" list, or None if the job is not in that list."""
         stdout = self._run(
-            self._command("lpstat", "-l", "-W", "all", "-o", self.queue_name)
+            self._command("lpstat", "-l", "-W", which, "-o", self.queue_name)
         )
         return self._parse_job_state(stdout, job_id)
 
@@ -107,16 +118,17 @@ class CupsPrinterService:
         return match.group(1) if match else None
 
     @staticmethod
-    def _parse_job_state(stdout: str, job_id: str) -> tuple[str, str]:
+    def _parse_job_state(stdout: str, job_id: str) -> tuple[str, str] | None:
         alerts = status = ""
-        in_job = False
+        found = in_job = False
         for line in stdout.splitlines():
             if not line.startswith(("\t", " ")):
                 in_job = line.split(maxsplit=1)[:1] == [job_id]
+                found = found or in_job
             elif in_job:
                 key, _, value = line.strip().partition(": ")
                 if key == "Alerts":
                     alerts = value
                 elif key == "Status":
                     status = value
-        return alerts, status
+        return (alerts, status) if found else None

@@ -104,99 +104,137 @@ def _lpstat(job_id, status, alerts, queue="DYMO-5XL"):
     )
 
 
-def _completed(stdout):
-    return subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr="")
+class FakeCups:
+    """Answer lpstat and cancel like CUPS, from a list of queue states.
+
+    Each state is a (completed_output, not_completed_output) pair. The
+    next state is used after each sleep.
+    """
+
+    def __init__(self, *states):
+        self.states = list(states)
+        self.commands = []
+
+    def run(self, cmd, **kwargs):
+        self.commands.append(cmd)
+        completed, not_completed = self.states[0]
+        if cmd[0] == "cancel":
+            stdout = ""
+        elif "completed" in cmd:
+            stdout = completed
+        else:
+            stdout = not_completed
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=stdout)
+
+    def sleep(self, seconds):
+        if len(self.states) > 1:
+            self.states.pop(0)
 
 
 @patch("printing.services.cups_printer.time")
 @patch("printing.services.cups_printer.subprocess.run")
 class TestCupsWaitForCompletion:
-    def _service(self):
-        return CupsPrinterService("DYMO-5XL", server="dymo-5xl:631")
+    def _wait(self, mock_run, mock_time, cups, timeout=20):
+        mock_run.side_effect = cups.run
+        mock_time.sleep.side_effect = cups.sleep
+        if not mock_time.monotonic.side_effect:
+            mock_time.monotonic.return_value = 0
+        service = CupsPrinterService("DYMO-5XL", server="dymo-5xl:631")
+        service.wait_for_completion("DYMO-5XL-7", timeout=timeout)
 
-    def test_returns_when_job_completed_successfully(self, mock_run, mock_time):
-        mock_time.monotonic.return_value = 0
-        mock_run.return_value = _completed(
-            _lpstat("DYMO-5XL-7", "", "job-completed-successfully")
+    def test_returns_when_job_is_in_completed_list(self, mock_run, mock_time):
+        # A real Dymo job keeps "processing-to-stop-point" when it completes.
+        cups = FakeCups(
+            (_lpstat("DYMO-5XL-7", "", "processing-to-stop-point"), ""),
         )
 
-        self._service().wait_for_completion("DYMO-5XL-7", timeout=20)
+        self._wait(mock_run, mock_time, cups)
 
-        args = mock_run.call_args[0][0]
-        assert args == [
+        assert cups.commands[0] == [
             "lpstat",
             "-h",
             "dymo-5xl:631",
             "-l",
             "-W",
-            "all",
+            "completed",
             "-o",
             "DYMO-5XL",
         ]
 
-    def test_keeps_polling_while_job_is_pending(self, mock_run, mock_time):
-        mock_time.monotonic.return_value = 0
-        mock_run.side_effect = [
-            _completed(_lpstat("DYMO-5XL-7", "Connected to printer.", "job-printing")),
-            _completed(_lpstat("DYMO-5XL-7", "", "job-completed-successfully")),
-        ]
+    def test_keeps_polling_while_job_is_not_completed(self, mock_run, mock_time):
+        cups = FakeCups(
+            ("", _lpstat("DYMO-5XL-7", "Connected to printer.", "job-printing")),
+            (_lpstat("DYMO-5XL-7", "", "job-completed-successfully"), ""),
+        )
 
-        self._service().wait_for_completion("DYMO-5XL-7", timeout=20)
+        self._wait(mock_run, mock_time, cups)
 
-        assert mock_run.call_count == 2
-        mock_time.sleep.assert_called_once()
+        assert mock_time.sleep.call_count == 1
+        assert [
+            "lpstat",
+            "-h",
+            "dymo-5xl:631",
+            "-l",
+            "-W",
+            "not-completed",
+            "-o",
+            "DYMO-5XL",
+        ] in cups.commands
 
     def test_ignores_other_jobs_in_the_queue(self, mock_run, mock_time):
-        mock_time.monotonic.return_value = 0
-        mock_run.side_effect = [
-            _completed(
-                _lpstat("DYMO-5XL-17", "", "job-completed-successfully")
-                + _lpstat("DYMO-5XL-7", "", "job-queued")
-            ),
-            _completed(_lpstat("DYMO-5XL-7", "", "job-completed-successfully")),
-        ]
+        cups = FakeCups(
+            (_lpstat("DYMO-5XL-17", "", "processing-to-stop-point"), ""),
+            (_lpstat("DYMO-5XL-7", "", "processing-to-stop-point"), ""),
+        )
 
-        self._service().wait_for_completion("DYMO-5XL-7", timeout=20)
+        self._wait(mock_run, mock_time, cups)
 
-        assert mock_run.call_count == 2
+        assert mock_time.sleep.call_count == 1
 
     @pytest.mark.parametrize(
         "alerts",
         ["job-canceled-by-user", "job-aborted-by-system", "job-completed-with-errors"],
     )
-    def test_raises_with_cups_status_when_job_did_not_print(
+    def test_raises_with_cups_status_when_completed_job_did_not_print(
         self, mock_run, mock_time, alerts
     ):
-        mock_time.monotonic.return_value = 0
-        mock_run.return_value = _completed(
-            _lpstat("DYMO-5XL-7", "Filter failed", alerts)
+        cups = FakeCups((_lpstat("DYMO-5XL-7", "Filter failed", alerts), ""))
+
+        with pytest.raises(PrintError, match="Filter failed"):
+            self._wait(mock_run, mock_time, cups)
+
+    def test_raises_when_pending_job_reports_errors(self, mock_run, mock_time):
+        cups = FakeCups(
+            ("", _lpstat("DYMO-5XL-7", "Filter failed", "job-completed-with-errors"))
         )
 
         with pytest.raises(PrintError, match="Filter failed"):
-            self._service().wait_for_completion("DYMO-5XL-7", timeout=20)
+            self._wait(mock_run, mock_time, cups)
 
     def test_cancels_job_and_raises_on_timeout(self, mock_run, mock_time):
         mock_time.monotonic.side_effect = [0, 5, 25]
-        pending = _completed(
-            _lpstat(
-                "DYMO-5XL-7",
-                "The printer may not exist or is unavailable at this time.",
-                "job-printing",
+        cups = FakeCups(
+            (
+                "",
+                _lpstat(
+                    "DYMO-5XL-7",
+                    "The printer may not exist or is unavailable at this time.",
+                    "job-printing",
+                ),
             )
         )
-        mock_run.side_effect = [pending, pending, _completed("")]
 
         with pytest.raises(PrintError, match="may not exist"):
-            self._service().wait_for_completion("DYMO-5XL-7", timeout=20)
+            self._wait(mock_run, mock_time, cups)
 
-        cancel_args = mock_run.call_args_list[-1][0][0]
-        assert cancel_args == ["cancel", "-h", "dymo-5xl:631", "DYMO-5XL-7"]
+        assert cups.commands[-1] == ["cancel", "-h", "dymo-5xl:631", "DYMO-5XL-7"]
 
     def test_raises_when_lpstat_fails(self, mock_run, mock_time):
         mock_time.monotonic.return_value = 0
         mock_run.return_value = subprocess.CompletedProcess(
             args=[], returncode=1, stdout="", stderr="lpstat: Scheduler is not running."
         )
+        service = CupsPrinterService("DYMO-5XL", server="dymo-5xl:631")
 
         with pytest.raises(PrintError, match="Scheduler is not running"):
-            self._service().wait_for_completion("DYMO-5XL-7", timeout=20)
+            service.wait_for_completion("DYMO-5XL-7", timeout=20)
