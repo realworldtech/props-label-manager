@@ -10,6 +10,11 @@ from printing.services.printer import PrintError, PrinterService
 
 logger = logging.getLogger(__name__)
 
+# Time that CUPS gets to send a job to the printer: a base time, plus time for
+# each label after the first.
+CUPS_WAIT_SECONDS = 20
+CUPS_WAIT_SECONDS_PER_LABEL = 5
+
 
 def _save_virtual_pdf(job: PrintJob, pdf_bytes: bytes) -> str:
     timestamp = timezone.now().strftime("%Y%m%d_%H%M%S")
@@ -56,7 +61,14 @@ def process_print_job(job: PrintJob) -> None:
                 job.printer.cups_queue,
                 server=job.printer.cups_server,
             )
-            service.send(pdf_bytes)
+            cups_job_id = service.send(pdf_bytes)
+            if not cups_job_id:
+                raise PrintError("CUPS accepted the job but gave no job ID")
+            service.wait_for_completion(
+                cups_job_id,
+                timeout=CUPS_WAIT_SECONDS
+                + CUPS_WAIT_SECONDS_PER_LABEL * (job.quantity - 1),
+            )
         else:
             service = PrinterService(job.printer.ip_address, job.printer.port)
             service.send(pdf_bytes)

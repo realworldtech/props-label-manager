@@ -256,3 +256,54 @@ class TestSyncConnections:
             original_client.stop.assert_called_once()
             MockClient.assert_called_once()
             assert conn.pk in cmd._clients
+
+
+@pytest.mark.django_db(transaction=True)
+class TestOnPrintJob:
+    def _printer(self):
+        from printing.models import LabelTemplate
+
+        LabelTemplate.objects.create(
+            name="T", width_mm=62, height_mm=62, is_default=True
+        )
+        conn = PropsConnection.objects.create(name="S", server_url="wss://s/ws/")
+        return Printer.objects.create(name="P", printer_type="virtual").pk, conn.pk
+
+    @pytest.mark.asyncio
+    async def test_raises_job_error_so_props_is_told_the_job_failed(self):
+        from printing.models import JobStatus
+        from printing.services.printer import PrintError
+
+        printer_pk, conn_pk = await asyncio.to_thread(self._printer)
+
+        def fail_job(job):
+            job.status = JobStatus.FAILED
+            job.error_message = "The printer may not exist"
+            job.save()
+
+        with patch(
+            "printing.management.commands.run_print_client.process_print_job",
+            side_effect=fail_job,
+        ):
+            with pytest.raises(PrintError, match="The printer may not exist"):
+                await Command()._on_print_job(
+                    conn_pk, {"job_id": "j1", "printer_id": str(printer_pk)}
+                )
+
+    @pytest.mark.asyncio
+    async def test_returns_normally_when_job_completed(self):
+        from printing.models import JobStatus
+
+        printer_pk, conn_pk = await asyncio.to_thread(self._printer)
+
+        def complete_job(job):
+            job.status = JobStatus.COMPLETED
+            job.save()
+
+        with patch(
+            "printing.management.commands.run_print_client.process_print_job",
+            side_effect=complete_job,
+        ):
+            await Command()._on_print_job(
+                conn_pk, {"job_id": "j1", "printer_id": str(printer_pk)}
+            )

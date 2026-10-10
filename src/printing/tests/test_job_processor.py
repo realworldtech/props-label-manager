@@ -255,3 +255,66 @@ class TestJobProcessor:
         job.refresh_from_db()
         assert job.status == JobStatus.FAILED
         assert "lp command failed" in job.error_message
+
+    def _cups_job(self, quantity=1):
+        template, _ = self._setup()
+        printer = Printer.objects.create(
+            name="CUPS Dymo",
+            printer_type=PrinterType.CUPS,
+            cups_queue="DYMO-5XL",
+            cups_server="dymo-5xl:631",
+        )
+        return PrintJob.objects.create(
+            printer=printer, template=template, barcode="B-1", quantity=quantity
+        )
+
+    @patch("printing.services.job_processor.CupsPrinterService")
+    @patch("printing.services.job_processor.LabelRenderer")
+    def test_cups_job_waits_for_cups_to_finish_before_completing(
+        self, MockRenderer, MockCupsService
+    ):
+        MockRenderer.return_value.render.return_value = b"%PDF-fake"
+        MockCupsService.return_value.send.return_value = "DYMO-5XL-9"
+        job = self._cups_job(quantity=3)
+
+        process_print_job(job)
+
+        MockCupsService.return_value.wait_for_completion.assert_called_once_with(
+            "DYMO-5XL-9", timeout=30
+        )
+        job.refresh_from_db()
+        assert job.status == JobStatus.COMPLETED
+
+    @patch("printing.services.job_processor.CupsPrinterService")
+    @patch("printing.services.job_processor.LabelRenderer")
+    def test_cups_job_fails_when_cups_cannot_reach_printer(
+        self, MockRenderer, MockCupsService
+    ):
+        MockRenderer.return_value.render.return_value = b"%PDF-fake"
+        MockCupsService.return_value.send.return_value = "DYMO-5XL-9"
+        MockCupsService.return_value.wait_for_completion.side_effect = PrintError(
+            "The printer may not exist or is unavailable at this time."
+        )
+        job = self._cups_job()
+
+        process_print_job(job)
+
+        job.refresh_from_db()
+        assert job.status == JobStatus.FAILED
+        assert "may not exist" in job.error_message
+        assert job.completed_at is None
+
+    @patch("printing.services.job_processor.CupsPrinterService")
+    @patch("printing.services.job_processor.LabelRenderer")
+    def test_cups_job_fails_when_lp_returns_no_job_id(
+        self, MockRenderer, MockCupsService
+    ):
+        MockRenderer.return_value.render.return_value = b"%PDF-fake"
+        MockCupsService.return_value.send.return_value = ""
+        job = self._cups_job()
+
+        process_print_job(job)
+
+        job.refresh_from_db()
+        assert job.status == JobStatus.FAILED
+        assert "job ID" in job.error_message

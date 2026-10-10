@@ -3,8 +3,15 @@ import logging
 
 from django.core.management.base import BaseCommand
 
-from printing.models import LabelTemplate, Printer, PrintJob, PropsConnection
+from printing.models import (
+    JobStatus,
+    LabelTemplate,
+    Printer,
+    PrintJob,
+    PropsConnection,
+)
 from printing.services.job_processor import process_print_job
+from printing.services.printer import PrintError
 from printing.services.ws_client import PropsWebSocketClient
 
 logger = logging.getLogger(__name__)
@@ -182,5 +189,8 @@ class Command(BaseCommand):
                 location_departments=data.get("location_departments", ""),
             )
             process_print_job(job)
+            # Raise so that ws_client tells PROPS that the job failed.
+            if job.status == JobStatus.FAILED:
+                raise PrintError(job.error_message or "Print job failed")
 
         await asyncio.to_thread(_process)
