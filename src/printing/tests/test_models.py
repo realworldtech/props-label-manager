@@ -187,6 +187,45 @@ class TestPrinter:
 
 
 @pytest.mark.django_db
+class TestPrinterCupsAddress:
+    def _cups(self, **kwargs):
+        return Printer(
+            name="Dymo", printer_type=PrinterType.CUPS, cups_queue="DYMO-5XL", **kwargs
+        )
+
+    def test_target_uri_uses_ip_address_and_port(self):
+        printer = self._cups(ip_address="10.66.68.57", port=9100)
+        assert printer.cups_target_uri == "socket://10.66.68.57:9100"
+
+    def test_target_uri_brackets_ipv6_address(self):
+        printer = self._cups(ip_address="fd00::57", port=9100)
+        assert printer.cups_target_uri == "socket://[fd00::57]:9100"
+
+    def test_target_uri_is_empty_without_ip_address(self):
+        assert self._cups().cups_target_uri == ""
+
+    def test_address_is_pending_when_cups_uses_another_address(self):
+        printer = self._cups(
+            ip_address="10.66.68.57", cups_device_uri="socket://10.66.66.18:9100"
+        )
+        assert printer.cups_address_pending is True
+
+    def test_address_is_not_pending_when_cups_uses_the_target(self):
+        printer = self._cups(
+            ip_address="10.66.68.57", cups_device_uri="socket://10.66.68.57:9100"
+        )
+        assert printer.cups_address_pending is False
+
+    def test_address_is_not_pending_without_ip_address(self):
+        printer = self._cups(cups_device_uri="socket://10.66.66.18:9100")
+        assert printer.cups_address_pending is False
+
+    def test_address_is_not_pending_for_tcp_printer(self):
+        printer = Printer(name="Zebra", ip_address="10.0.0.1")
+        assert printer.cups_address_pending is False
+
+
+@pytest.mark.django_db
 class TestPropsConnection:
     def test_create_connection(self):
         conn = PropsConnection.objects.create(

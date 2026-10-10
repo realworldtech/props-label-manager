@@ -159,3 +159,82 @@ class TestSendTestPrint:
         assert response.status_code == 302
         job = PrintJob.objects.get()
         assert job.status == JobStatus.FAILED
+
+
+@pytest.fixture
+def cups_printer(template):
+    return Printer.objects.create(
+        name="Upstairs Dymo",
+        printer_type=PrinterType.CUPS,
+        cups_queue="DYMO-5XL",
+        cups_server="dymo-5xl:631",
+        ip_address="10.66.68.57",
+        cups_device_uri="socket://10.66.68.57:9100",
+        default_template=template,
+    )
+
+
+def _change_url(printer_pk):
+    return f"/admin/printing/printer/{printer_pk}/change/"
+
+
+def _messages(response):
+    return [str(m) for m in response.context["messages"]]
+
+
+@pytest.mark.django_db
+class TestCupsPrinterAddressAdmin:
+    @patch(PROCESS_JOB)
+    def test_test_print_waits_until_new_address_is_applied(
+        self, mock_process, admin_client, cups_printer
+    ):
+        cups_printer.cups_device_uri = "socket://10.66.66.18:9100"
+        cups_printer.save()
+
+        response = admin_client.post(_test_print_url(cups_printer.pk), follow=True)
+
+        mock_process.assert_not_called()
+        assert PrintJob.objects.count() == 0
+        assert any("not applied yet" in m for m in _messages(response))
+
+    @patch(PROCESS_JOB)
+    def test_test_print_runs_when_address_is_applied(
+        self, mock_process, admin_client, cups_printer
+    ):
+        admin_client.post(_test_print_url(cups_printer.pk))
+
+        mock_process.assert_called_once()
+
+    def test_change_page_shows_address_in_use_by_cups(self, admin_client, cups_printer):
+        response = admin_client.get(_change_url(cups_printer.pk))
+
+        assert b"socket://10.66.68.57:9100" in response.content
+
+    def test_changing_address_tells_user_when_it_applies(
+        self, admin_client, cups_printer, template
+    ):
+        response = admin_client.post(
+            _change_url(cups_printer.pk),
+            {
+                "name": cups_printer.name,
+                "printer_type": PrinterType.CUPS,
+                "ip_address": "10.66.70.20",
+                "port": 9100,
+                "cups_queue": "DYMO-5XL",
+                "is_active": "on",
+                "default_template": template.pk,
+                "status": "unknown",
+            },
+            follow=True,
+        )
+
+        cups_printer.refresh_from_db()
+        assert cups_printer.ip_address == "10.66.70.20"
+        assert any("10 seconds" in m for m in _messages(response))
+
+    def test_list_shows_printer_address_for_cups_printer(
+        self, admin_client, cups_printer
+    ):
+        response = admin_client.get("/admin/printing/printer/")
+
+        assert b"10.66.68.57:9100" in response.content

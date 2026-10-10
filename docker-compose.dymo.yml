@@ -1,6 +1,9 @@
 # Dymo label printers — one service per physical printer.
 # The print-client auto-discovers containers with the "props.printer" label.
 # Copy the example below for each printer, setting PRINTER_URI to the real IP.
+# PRINTER_URI sets the first address only. The CUPS queue stays in the volume,
+# so a later change to PRINTER_URI has no effect. To change the address, edit
+# the IP address of the printer in the admin. The print-client applies it.
 # See: https://github.com/realworldtech/dymolp-docker
 
 services:

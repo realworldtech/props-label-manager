@@ -21,3 +21,12 @@ class PrinterService:
             raise PrintError(f"Failed to connect to {self.ip_address}:{self.port}: {e}")
         finally:
             sock.close()
+
+
+def is_reachable(host: str, port: int, timeout: float = 3) -> bool:
+    """Return True if a TCP connection to the printer opens."""
+    try:
+        socket.create_connection((host, port), timeout=timeout).close()
+    except OSError:
+        return False
+    return True

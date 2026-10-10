@@ -5,7 +5,7 @@ from django.http import HttpResponse
 from django.shortcuts import redirect
 from django.urls import reverse
 from django.utils.html import format_html
-from unfold.admin import ModelAdmin, StackedInline, TabularInline
+from unfold.admin import ModelAdmin, StackedInline
 from unfold.contrib.filters.admin import ChoicesDropdownFilter
 from unfold.decorators import action, display
 
@@ -153,7 +153,7 @@ class PrinterAdmin(ModelAdmin):
     ]
     list_filter = [("status", ChoicesDropdownFilter), "is_active", "printer_type"]
     search_fields = ["name", "ip_address", "cups_queue"]
-    readonly_fields = ["cups_server"]
+    readonly_fields = ["cups_server", "cups_device_uri"]
     autocomplete_fields = ["default_template"]
     fieldsets = (
         (
@@ -164,6 +164,7 @@ class PrinterAdmin(ModelAdmin):
                     "printer_type",
                     "ip_address",
                     "port",
+                    "cups_device_uri",
                     "cups_queue",
                     "cups_server",
                     "is_active",
@@ -179,6 +180,14 @@ class PrinterAdmin(ModelAdmin):
         from printing.services.job_processor import process_print_job
 
         printer = self.get_object(request, object_id)
+
+        if printer.cups_address_pending:
+            messages.warning(
+                request,
+                f"The new address {printer.cups_target_uri} is not applied yet. "
+                "Wait approximately 10 seconds, then try again.",
+            )
+            return redirect(reverse("admin:printing_printer_change", args=[object_id]))
 
         template = printer.default_template
         if template is None:
@@ -200,6 +209,10 @@ class PrinterAdmin(ModelAdmin):
             category_name="Test Category",
             department_name="Test Department",
             site_short_name="TST",
+            location_name="Test Location",
+            location_description="A test location for label printing",
+            location_categories="Test Category",
+            location_departments="Test Department",
         )
 
         process_print_job(job)
@@ -215,8 +228,19 @@ class PrinterAdmin(ModelAdmin):
 
         return redirect(reverse("admin:printing_printjob_change", args=[job.pk]))
 
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        if obj.cups_address_pending:
+            messages.info(
+                request,
+                f"The print client will change the CUPS queue to "
+                f"{obj.cups_target_uri} in approximately 10 seconds.",
+            )
+
     @display(description="Address")
     def display_address(self, obj):
+        if obj.printer_type == PrinterType.CUPS and obj.ip_address:
+            return f"{obj.ip_address}:{obj.port} via {obj.cups_queue}"
         if obj.printer_type == PrinterType.CUPS:
             server = f" @ {obj.cups_server}" if obj.cups_server else ""
             return f"{obj.cups_queue}{server}" if obj.cups_queue else "-"

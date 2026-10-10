@@ -46,6 +46,7 @@ class TestSyncConnections:
         cmd._tasks = {}
         cmd._client_name = "Test Client"
         cmd._printer_fingerprint = None
+        cmd._last_status_check = None
         return cmd
 
     @pytest.mark.asyncio
@@ -307,3 +308,64 @@ class TestOnPrintJob:
             await Command()._on_print_job(
                 conn_pk, {"job_id": "j1", "printer_id": str(printer_pk)}
             )
+
+
+@pytest.mark.django_db(transaction=True)
+class TestPrinterStatusCheck:
+    REACHABLE = "printing.management.commands.run_print_client.is_reachable"
+
+    def _printers(self):
+        dymo = Printer.objects.create(
+            name="Dymo",
+            printer_type="cups",
+            cups_queue="DYMO-5XL",
+            ip_address="10.66.68.57",
+        )
+        no_ip = Printer.objects.create(
+            name="No IP", printer_type="cups", cups_queue="OTHER"
+        )
+        zebra = Printer.objects.create(name="Zebra", ip_address="10.66.68.112")
+        return dymo, no_ip, zebra
+
+    def test_sets_cups_printer_online_when_reachable(self):
+        dymo, no_ip, zebra = self._printers()
+
+        with patch(self.REACHABLE, return_value=True) as reachable:
+            Command()._check_printer_status()
+
+        reachable.assert_called_once_with("10.66.68.57", 9100)
+        for p in (dymo, no_ip, zebra):
+            p.refresh_from_db()
+        assert dymo.status == "online"
+        assert no_ip.status == "unknown"
+        assert zebra.status == "unknown"
+
+    def test_sets_cups_printer_offline_when_unreachable(self):
+        dymo, _, _ = self._printers()
+
+        with patch(self.REACHABLE, return_value=False):
+            Command()._check_printer_status()
+
+        dymo.refresh_from_db()
+        assert dymo.status == "offline"
+
+    @pytest.mark.asyncio
+    async def test_sync_checks_status_at_most_once_a_minute(self):
+        cmd = Command()
+        cmd._clients = {}
+        cmd._tasks = {}
+        cmd._client_name = "Test"
+        cmd._printer_fingerprint = None
+        cmd._last_status_check = None
+
+        with (
+            patch.object(cmd, "_discover_printers", return_value=[]),
+            patch.object(cmd, "_check_printer_status") as check,
+            patch("printing.management.commands.run_print_client.time") as mock_time,
+        ):
+            mock_time.monotonic.side_effect = [100, 130, 161]
+            await cmd._sync_connections()
+            await cmd._sync_connections()
+            await cmd._sync_connections()
+
+        assert check.call_count == 2

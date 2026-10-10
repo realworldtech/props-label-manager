@@ -2,7 +2,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from printing.services.printer import PrintError, PrinterService
+from printing.services.printer import PrintError, PrinterService, is_reachable
 
 
 class TestPrinterService:
@@ -37,3 +37,18 @@ class TestPrinterService:
             service = PrinterService("192.168.1.100", 9100, timeout=10)
             service.send(b"data")
             mock_socket.settimeout.assert_called_once_with(10)
+
+
+class TestIsReachable:
+    def test_true_when_tcp_connection_opens(self):
+        with patch("printing.services.printer.socket.create_connection") as connect:
+            assert is_reachable("10.66.68.57", 9100) is True
+        connect.assert_called_once_with(("10.66.68.57", 9100), timeout=3)
+        connect.return_value.close.assert_called_once()
+
+    def test_false_when_tcp_connection_fails(self):
+        with patch(
+            "printing.services.printer.socket.create_connection",
+            side_effect=OSError("No route to host"),
+        ):
+            assert is_reachable("10.66.66.18", 9100) is False

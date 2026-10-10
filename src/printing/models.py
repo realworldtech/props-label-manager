@@ -186,7 +186,13 @@ class Printer(models.Model):
         choices=PrinterType.choices,
         default=PrinterType.TCP,
     )
-    ip_address = models.GenericIPAddressField(blank=True, null=True)
+    ip_address = models.GenericIPAddressField(
+        blank=True,
+        null=True,
+        help_text="The network address of the printer. For a CUPS printer, the "
+        "print client applies this address to the CUPS queue in approximately "
+        "10 seconds.",
+    )
     port = models.IntegerField(default=9100)
     cups_queue = models.CharField(
         max_length=200,
@@ -202,6 +208,14 @@ class Printer(models.Model):
         help_text="CUPS server address (e.g. dymo-5xl:631). "
         "Auto-populated by Docker discovery.",
     )
+    cups_device_uri = models.CharField(
+        "address in use by CUPS",
+        max_length=200,
+        blank=True,
+        default="",
+        help_text="The address that the CUPS queue sends jobs to now. "
+        "The print client updates this value.",
+    )
     is_active = models.BooleanField(default=True)
     default_template = models.ForeignKey(
         LabelTemplate, on_delete=models.SET_NULL, blank=True, null=True
@@ -216,6 +230,23 @@ class Printer(models.Model):
 
     class Meta:
         ordering = ["name"]
+
+    @property
+    def cups_target_uri(self) -> str:
+        """The CUPS device URI for the address that is set on this printer."""
+        if not self.ip_address:
+            return ""
+        host = f"[{self.ip_address}]" if ":" in self.ip_address else self.ip_address
+        return f"socket://{host}:{self.port}"
+
+    @property
+    def cups_address_pending(self) -> bool:
+        """True if the print client has not yet applied the address to CUPS."""
+        return (
+            self.printer_type == PrinterType.CUPS
+            and bool(self.cups_target_uri)
+            and self.cups_target_uri != self.cups_device_uri
+        )
 
     def clean(self):
         if self.printer_type == PrinterType.TCP and not self.ip_address:

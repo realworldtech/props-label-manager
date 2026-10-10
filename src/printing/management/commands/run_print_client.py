@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 
 from django.core.management.base import BaseCommand
 
@@ -7,14 +8,19 @@ from printing.models import (
     JobStatus,
     LabelTemplate,
     Printer,
+    PrinterStatus,
+    PrinterType,
     PrintJob,
     PropsConnection,
 )
 from printing.services.job_processor import process_print_job
-from printing.services.printer import PrintError
+from printing.services.printer import PrintError, is_reachable
 from printing.services.ws_client import PropsWebSocketClient
 
 logger = logging.getLogger(__name__)
+
+# The time between printer reachability checks.
+STATUS_CHECK_SECONDS = 60
 
 
 class Command(BaseCommand):
@@ -44,6 +50,7 @@ class Command(BaseCommand):
         self._tasks = {}  # connection_id -> asyncio.Task
         self._client_name = client_name
         self._printer_fingerprint = None
+        self._last_status_check = None
 
         while True:
             await self._sync_connections()
@@ -60,6 +67,14 @@ class Command(BaseCommand):
                     r["cups_queue"],
                     r["cups_server"],
                 )
+
+        now = time.monotonic()
+        if (
+            self._last_status_check is None
+            or now - self._last_status_check >= STATUS_CHECK_SECONDS
+        ):
+            self._last_status_check = now
+            await asyncio.to_thread(self._check_printer_status)
 
         # Remove dead tasks (crashed or unexpectedly finished)
         dead_ids = [conn_id for conn_id, task in self._tasks.items() if task.done()]
@@ -134,6 +149,19 @@ class Command(BaseCommand):
         )
         printer_fp = frozenset(printers)
         return conn_dict, printer_fp
+
+    def _check_printer_status(self):
+        """Set each CUPS printer online or offline from a TCP connection test."""
+        printers = Printer.objects.filter(
+            is_active=True, printer_type=PrinterType.CUPS, ip_address__isnull=False
+        )
+        for printer in printers:
+            reachable = is_reachable(printer.ip_address, printer.port)
+            status = PrinterStatus.ONLINE if reachable else PrinterStatus.OFFLINE
+            if printer.status != status:
+                logger.info("Printer %s is now %s", printer.name, status)
+                printer.status = status
+                printer.save(update_fields=["status"])
 
     def _discover_printers(self):
         from printing.services.docker_discovery import discover_printers
