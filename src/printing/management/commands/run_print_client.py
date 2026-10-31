@@ -102,9 +102,7 @@ class Command(BaseCommand):
         ):
             logger.info("Printer configuration changed, restarting all connections")
             for conn_id in list(running_ids):
-                self._clients[conn_id].stop()
-                del self._clients[conn_id]
-                del self._tasks[conn_id]
+                await self._stop_client(conn_id)
             running_ids = set()
         self._printer_fingerprint = printer_fp
 
@@ -126,10 +124,19 @@ class Command(BaseCommand):
 
         # Stop removed/deactivated connections
         for conn_id in running_ids - desired_ids:
-            self._clients[conn_id].stop()
-            del self._clients[conn_id]
-            del self._tasks[conn_id]
+            await self._stop_client(conn_id)
             logger.info("Stopped client for connection %s", conn_id)
+
+    async def _stop_client(self, conn_id):
+        """Stop a client and wait until its socket is closed.
+
+        If the old socket closes after a new one authenticates, PROPS marks
+        the client as disconnected.
+        """
+        self._clients.pop(conn_id).stop()
+        task = self._tasks.pop(conn_id)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
     def _get_desired_state(self):
         """Synchronous DB read — called via to_thread.

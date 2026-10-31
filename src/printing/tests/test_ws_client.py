@@ -3,6 +3,7 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
+import websockets
 
 from printing.services.protocol import PROTOCOL_VERSION, MessageType, ServerMessage
 from printing.services.ws_client import PropsWebSocketClient
@@ -246,3 +247,36 @@ class TestHandleMessage:
             client_name="Test",
         )
         assert client._protocol_version == "2"
+
+
+class TestConnectCancellation:
+    @pytest.mark.asyncio
+    async def test_cancelling_connect_closes_the_socket(self):
+        authenticated = asyncio.Event()
+        server_saw_close = asyncio.Event()
+
+        async def handler(ws):
+            await ws.recv()
+            await ws.send(json.dumps({"type": "auth_result", "success": True}))
+            authenticated.set()
+            try:
+                await ws.wait_closed()
+            finally:
+                server_saw_close.set()
+
+        async with websockets.serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            client = PropsWebSocketClient(
+                connection_id=1,
+                server_url=f"ws://127.0.0.1:{port}/",
+                client_name="Test",
+                pairing_token="token-123",
+            )
+            with patch.object(client, "_build_printer_info", return_value=[]):
+                task = asyncio.create_task(client.connect())
+                await asyncio.wait_for(authenticated.wait(), 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+            await asyncio.wait_for(server_saw_close.wait(), 5)

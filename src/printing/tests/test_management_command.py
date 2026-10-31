@@ -32,10 +32,8 @@ def _make_ws_mock():
 
 
 def _make_live_task():
-    """Create a mock task that reports as still running."""
-    task = MagicMock()
-    task.done.return_value = False
-    return task
+    """Create a task that runs until it is cancelled."""
+    return asyncio.create_task(asyncio.Event().wait())
 
 
 @pytest.mark.django_db(transaction=True)
@@ -102,6 +100,28 @@ class TestSyncConnections:
         assert conn.pk not in cmd._clients
         assert conn.pk not in cmd._tasks
         mock_client.stop.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_deactivated_connection_task_is_finished_after_sync(self):
+        conn = await asyncio.to_thread(
+            PropsConnection.objects.create,
+            name="Server B2",
+            server_url="wss://server-b2.example.com/ws/",
+            pairing_token="token-b2",
+            is_active=False,
+        )
+        cmd = self._make_command()
+        task = _make_live_task()
+        cmd._clients[conn.pk] = MagicMock()
+        cmd._tasks[conn.pk] = task
+
+        with patch(
+            "printing.management.commands.run_print_client.PropsWebSocketClient",
+            new_callable=_make_ws_mock,
+        ):
+            await cmd._sync_connections()
+
+        assert task.done()
 
     @pytest.mark.asyncio
     async def test_idempotent_when_nothing_changes(self):
@@ -257,6 +277,45 @@ class TestSyncConnections:
             original_client.stop.assert_called_once()
             MockClient.assert_called_once()
             assert conn.pk in cmd._clients
+
+    @pytest.mark.asyncio
+    async def test_printer_change_ends_old_connection_before_new_one_starts(self):
+        """PROPS marks the client disconnected if the old socket closes last."""
+        conn = await asyncio.to_thread(
+            PropsConnection.objects.create,
+            name="Server H",
+            server_url="wss://server-h.example.com/ws/",
+            pairing_token="token-h",
+            is_active=True,
+        )
+        cmd = self._make_command()
+        with patch(
+            "printing.management.commands.run_print_client.PropsWebSocketClient",
+            new_callable=_make_ws_mock,
+        ):
+            await cmd._sync_connections()
+        old_task = _make_live_task()
+        cmd._tasks[conn.pk] = old_task
+
+        await asyncio.to_thread(
+            Printer.objects.create, name="New Printer", ip_address="192.168.1.201"
+        )
+
+        old_task_done_at_new_client = []
+
+        def _new_client(**kwargs):
+            old_task_done_at_new_client.append(old_task.done())
+            client = MagicMock()
+            client.connect = AsyncMock()
+            return client
+
+        with patch(
+            "printing.management.commands.run_print_client.PropsWebSocketClient",
+            side_effect=_new_client,
+        ):
+            await cmd._sync_connections()
+
+        assert old_task_done_at_new_client == [True]
 
 
 @pytest.mark.django_db(transaction=True)
